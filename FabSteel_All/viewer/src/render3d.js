@@ -3,6 +3,7 @@
   'use strict';
   const FS = root.FSCore;
   const FACES = [[0, 2, 6, 4], [1, 3, 7, 5], [0, 1, 5, 4], [2, 3, 7, 6], [0, 1, 3, 2], [4, 5, 7, 6]];
+  const cx0 = (a, vz, foc, cx) => cx + a / vz * foc;
   const EDGES = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
   const LIGHT = norm3([0.45, -0.6, 0.85]);
   const FOV = 42 * Math.PI / 180; let NEAR = 50; const MIN_DIST = 6;
@@ -33,7 +34,8 @@
     /* ---------- model ---------- */
     setModel(M) {
       this.M = M; this.hl = null; this.sel = null; this.sec = null; this.markers = []; this.hlLines = [];
-      this.lite = M.parts.length > 4000;
+      this.lite = M.parts.length > 1500;
+      this.resize();
       this.fit(false);
     }
     setState(s) {
@@ -83,7 +85,7 @@
     resize() {
       const p = this.cv.parentElement || this.cv;
       const w = Math.max(100, p.clientWidth), h = Math.max(100, p.clientHeight);
-      this.dpr = Math.min(window.devicePixelRatio || 1, 3);
+      this.dpr = Math.min(window.devicePixelRatio || 1, (this.M && this.M.parts.length > 1500) ? 1.5 : 2.5);
       this.cv.width = Math.round(w * this.dpr); this.cv.height = Math.round(h * this.dpr);
       this.cv.style.width = w + 'px'; this.cv.style.height = h + 'px';
       this.W = w; this.H = h; this.requestRender();
@@ -172,16 +174,48 @@
       // parts -> faces
       const hl = this.hl, sel = this.sel, sec = this.sec, anySel = !!hl || sel != null;
       const faces = []; const wire = [];
+      const fastGlass = M.parts.length > 400 && !print && !(M.parts.length <= 1500 && false);
+      const bigGlass = M.parts.length > 1500 && !print && (this._interacting || M.parts.length > 8000); // big model while moving: glass wireframe only
+      const glassPath = new Path2D();
       const camPos = P.B.pos;
+      // ---- fast glass pass (typed arrays, no allocations) for big models ----
+      if (fastGlass) {
+        if (!M._cf) { // flat corner cache + size order, built once
+          const n = M.parts.length; M._cf = new Float64Array(n * 24); const sz = new Float64Array(n);
+          for (let i = 0; i < n; i++) { const C = FS.corners(M.parts[i]); for (let k = 0; k < 8; k++) { M._cf[i * 24 + k * 3] = C[k][0]; M._cf[i * 24 + k * 3 + 1] = C[k][1]; M._cf[i * 24 + k * 3 + 2] = C[k][2]; } const bb = M.parts[i].bb; sz[i] = Math.hypot(bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]); }
+          M._order = Array.from({ length: n }, (_, i) => i).sort((a, c) => sz[c] - sz[a]);
+        }
+        const cf = M._cf, ord = M._order, B = P.B, px = B.pos[0], py = B.pos[1], pz = B.pos[2], foc = P.focal, ccx = w / 2, ccy = h / 2;
+        const fx = B.f[0], fy = B.f[1], fz = B.f[2], rx = B.r[0], ry = B.r[1], rz = B.r[2], ux = B.u[0], uy = B.u[1], uz = B.u[2];
+        const budget = this._interacting && ord.length > 6000 ? 6000 : ord.length; // while moving: only the biggest parts
+        const minPx = this._interacting ? 7 : 2.5; const sx = new Float64Array(8), sy = new Float64Array(8);
+        for (let q = 0; q < budget; q++) {
+          const i = ord[q], p = M.parts[i];
+          const isSel = p.id === sel, isSec = sec && sec.has(p.id), isHl = hl && hl.has(p.id);
+          if (!((anySel || bigGlass) && !isSel && !isHl && !isSec)) continue; // not glass -> normal path
+          if (!this.ghost) { p._skip = true; continue; }
+          let near = false, mnx = 1e9, mxx = -1e9, mny = 1e9, mxy = -1e9; const o = i * 24;
+          for (let k = 0; k < 8; k++) {
+            const dx = cf[o + k * 3] - px, dy = cf[o + k * 3 + 1] - py, dz = cf[o + k * 3 + 2] - pz;
+            const vz = dx * fx + dy * fy + dz * fz; if (vz < NEAR) { near = true; break; }
+            const X = cx0(dx * rx + dy * ry + dz * rz, vz, foc, ccx), Y = ccy - (dx * ux + dy * uy + dz * uz) / vz * foc;
+            sx[k] = X; sy[k] = Y; if (X < mnx) mnx = X; if (X > mxx) mxx = X; if (Y < mny) mny = Y; if (Y > mxy) mxy = Y;
+          }
+          if (near) { const C = FS.corners(p); wire.push({ p, V: C.map(c => P.toView(c)), isSel, isSec, isHl, dim: true }); continue; }
+          if (mxx < 0 || mnx > w || mxy < 0 || mny > h) continue;
+          if (Math.max(mxx - mnx, mxy - mny) < minPx) continue;
+          for (let ei = 0; ei < 12; ei++) { const a = EDGES[ei][0], b3 = EDGES[ei][1]; glassPath.moveTo(sx[a], sy[a]); glassPath.lineTo(sx[b3], sy[b3]); }
+        }
+      }
       for (const p of M.parts) {
-        const C = FS.corners(p);
-        const V = new Array(8); let ok = true;
-        for (let i = 0; i < 8; i++) { V[i] = P.toView(C[i]); if (V[i][2] < NEAR) ok = false; }
         const isSel = p.id === sel;
         const isSec = sec && sec.has(p.id);
         const isHl = hl && hl.has(p.id);
-        const dim = anySel && !isSel && !isHl && !isSec;
-        if (dim && !this.ghost) continue;
+        const dim = (anySel || bigGlass) && !isSel && !isHl && !isSec;
+        if (dim && (!this.ghost || fastGlass)) continue; // glass parts of big models were drawn by the fast pass
+        const C = FS.corners(p);
+        const V = new Array(8); let ok = true;
+        for (let i = 0; i < 8; i++) { V[i] = P.toView(C[i]); if (V[i][2] < NEAR) ok = false; }
         if (!ok) { // near clip: draw edges only
           wire.push({ p, V, isSel, isSec, isHl, dim }); continue;
         }
@@ -204,7 +238,6 @@
       faces.sort((a, b2) => b2.depth - a.depth);
       this.faceCache = [];
       const fillAll = !(this.lite && this._interacting);
-      const glassPath = new Path2D();
       for (const f of faces) {
         const k = f.p.k; let col = KIND_COLOR[k] || KIND_COLOR.plate;
         let r = col[0], g2 = col[1], bl = col[2];
@@ -240,6 +273,10 @@
         const v = P.toView(m); if (v[2] < NEAR) continue; const s = P.scr(v);
         const dd = (m[3] || 20), rr = Math.max(4.2, dd * 0.87 / v[2] * P.focal); // hex head circumradius ~0.87 d
         if (s[0] < -rr || s[0] > w + rr || s[1] < -rr || s[1] > h + rr) continue;
+        if (this.markers.length > 300 && rr < 9) { // many bolts: cheap flat marker (keeps phones fast)
+          ctx.fillStyle = '#ffc61a'; ctx.strokeStyle = '#4a2c00'; ctx.lineWidth = 0.8;
+          ctx.beginPath(); ctx.arc(s[0], s[1], rr, 0, 6.2832); ctx.fill(); if (rr > 3) ctx.stroke(); continue;
+        }
         ctx.save(); ctx.translate(s[0], s[1]);
         if (!print) { ctx.globalAlpha = 0.35; ctx.fillStyle = '#ffb400'; ctx.beginPath(); ctx.arc(0, 0, rr * 1.9 + 2, 0, 6.2832); ctx.fill(); ctx.globalAlpha = 1; }
         ctx.beginPath(); for (let i = 0; i < 6; i++) { const a = Math.PI / 6 + i * Math.PI / 3; ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); } ctx.closePath();

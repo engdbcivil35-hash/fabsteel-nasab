@@ -1,0 +1,37 @@
+name: Build Windows app
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find project folder
+        shell: bash
+        run: |
+          ROOT=$(dirname "$(find . -maxdepth 4 -type d -name viewer -not -path './node_modules/*' | head -1)")
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "Project folder: $ROOT"
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Build viewer and copy into the app
+        shell: bash
+        run: |
+          node "$ROOT/viewer/build.js"
+          cp "$ROOT/viewer/dist/FabSteelViewer.html" "$ROOT/electron/app/"
+      - name: Build Electron app
+        working-directory: ${{ env.ROOT }}/electron
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm install
+          npx electron-builder --win portable nsis --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FabSteelViewer-windows
+          path: ${{ env.ROOT }}/electron/dist/*.exe

@@ -1,0 +1,33 @@
+name: Build Tekla Exporter
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  exporter:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find project folder
+        shell: bash
+        run: |
+          ROOT=$(dirname "$(find . -maxdepth 4 -type d -name tekla-plugin | head -1)")
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '8.0.x' }
+      - name: Build FabSteelExport
+        working-directory: ${{ env.ROOT }}/tekla-plugin
+        run: dotnet build FabSteelExport.csproj -c Release -o dist
+      - name: Collect files
+        shell: bash
+        run: |
+          mkdir -p out/dist
+          cp "$ROOT/tekla-plugin/dist/FabSteelExport.exe"* out/dist/
+          cp "$ROOT/tekla-plugin/install.bat" "$ROOT/tekla-plugin/restore.bat" out/
+          cp -r "$ROOT/tekla-plugin/macro" out/macro
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FabSteel-Tekla-Exporter
+          path: out
